@@ -36,12 +36,14 @@ const DEFAULT_PORT = 18801;
 const UPSTREAM_HOST = 'api.anthropic.com';
 const VERSION = '2.2.3';
 
-// Claude Code version to emulate (update when new CC versions are released)
-const CC_VERSION = '2.1.97';
+// Claude Code version to emulate — auto-extracted from local CC binary at startup.
+// Falls back to these defaults if extraction fails.
+let CC_VERSION = '2.1.97';
 
-// Billing fingerprint constants (matches real CC utils/fingerprint.ts)
-const BILLING_HASH_SALT = '59cf53e54c78';
-const BILLING_HASH_INDICES = [4, 7, 20];
+// Billing fingerprint constants — auto-extracted from local CC binary at startup.
+// Falls back to these defaults if extraction fails.
+let BILLING_HASH_SALT = '59cf53e54c78';
+let BILLING_HASH_INDICES = [4, 7, 20];
 
 // Persistent per-instance identifiers (generated once at startup)
 const DEVICE_ID = crypto.randomBytes(32).toString('hex');
@@ -68,6 +70,117 @@ const CC_TOOL_STUBS = [
   '{"name":"NotebookEdit","description":"Edit notebook cells","input_schema":{"type":"object","properties":{"notebook_path":{"type":"string"},"cell_index":{"type":"integer"}},"required":["notebook_path"]}}',
   '{"name":"TodoRead","description":"Read current task list","input_schema":{"type":"object","properties":{}}}'
 ];
+
+// ─── Auto-Extract CC Constants ──────────────────────────────────────────────
+// D1/D2 fix: Extract billing fingerprint salt, indices, and version from the
+// local Claude Code binary at startup. This makes the proxy resilient to CC
+// updates that change these constants. Falls back to hardcoded defaults above.
+
+const { execSync } = require('child_process');
+
+function autoExtractCCConstants() {
+  const extracted = { version: null, salt: null, indices: null };
+
+  // D2: Extract CC version from `claude --version`
+  try {
+    const versionOut = execSync('claude --version 2>/dev/null', { timeout: 5000, encoding: 'utf8' }).trim();
+    // Expected format: "2.1.42 (Claude Code)" or just "2.1.42"
+    const vMatch = versionOut.match(/(\d+\.\d+\.\d+)/);
+    if (vMatch) {
+      extracted.version = vMatch[1];
+    }
+  } catch (e) {
+    // claude CLI not available or errored — fall through to binary scan
+  }
+
+  // D1: Extract salt and indices from the CC binary via strings
+  try {
+    // Resolve the claude binary path (may be a symlink)
+    let claudePath;
+    try {
+      claudePath = execSync('readlink -f $(which claude) 2>/dev/null', { timeout: 5000, encoding: 'utf8' }).trim();
+    } catch {
+      claudePath = null;
+    }
+
+    if (claudePath && fs.existsSync(claudePath)) {
+      // Extract the fingerprint function source from the compiled binary.
+      // We look for the l9A (or similar) function pattern that contains:
+      //   [4,7,20].map(...)  and  Ug0="59cf53e54c78"
+      const stringsOut = execSync(
+        `strings "${claudePath}" | grep -A3 'createHash.*sha256' | head -40`,
+        { timeout: 15000, encoding: 'utf8', maxBuffer: 1024 * 1024 }
+      );
+
+      // Also do a broader search for the salt and indices pattern
+      const fullScan = execSync(
+        `strings "${claudePath}" | grep -E '(="[0-9a-f]{12}"|\\[[0-9]+,[0-9]+,[0-9]+\\]\\.map)' | head -20`,
+        { timeout: 15000, encoding: 'utf8', maxBuffer: 1024 * 1024 }
+      );
+
+      // Extract salt: pattern like Ug0="59cf53e54c78" or var salt="..."
+      const saltMatch = fullScan.match(/="([0-9a-f]{12})"/);
+      if (saltMatch) {
+        extracted.salt = saltMatch[1];
+      }
+
+      // Extract indices: pattern like [4,7,20].map
+      const indicesMatch = fullScan.match(/\[(\d+),(\d+),(\d+)\]\.map/);
+      if (indicesMatch) {
+        extracted.indices = [parseInt(indicesMatch[1]), parseInt(indicesMatch[2]), parseInt(indicesMatch[3])];
+      }
+
+      // If salt not found in narrow search, try the VERSION object pattern
+      if (!extracted.salt) {
+        const versionScan = execSync(
+          `strings "${claudePath}" | grep '59cf53e54c78\\|BILLING_HASH\\|Ug0=' | head -10`,
+          { timeout: 15000, encoding: 'utf8', maxBuffer: 1024 * 1024 }
+        );
+        const saltMatch2 = versionScan.match(/([0-9a-f]{12})/);
+        if (saltMatch2) {
+          extracted.salt = saltMatch2[1];
+        }
+      }
+
+      // Also extract version from binary if CLI method failed
+      if (!extracted.version) {
+        const vScan = execSync(
+          `strings "${claudePath}" | grep 'VERSION:"' | head -5`,
+          { timeout: 15000, encoding: 'utf8', maxBuffer: 512 * 1024 }
+        );
+        const vMatch = vScan.match(/VERSION:"(\d+\.\d+\.\d+)"/);
+        if (vMatch) {
+          extracted.version = vMatch[1];
+        }
+      }
+    }
+  } catch (e) {
+    // Binary scan failed — will use defaults
+  }
+
+  // Apply extracted values (only override if we got valid data)
+  let updated = [];
+  if (extracted.version && extracted.version !== CC_VERSION) {
+    CC_VERSION = extracted.version;
+    updated.push(`version → ${CC_VERSION}`);
+  }
+  if (extracted.salt && extracted.salt !== BILLING_HASH_SALT) {
+    BILLING_HASH_SALT = extracted.salt;
+    updated.push(`salt → ${BILLING_HASH_SALT}`);
+  }
+  if (extracted.indices && JSON.stringify(extracted.indices) !== JSON.stringify(BILLING_HASH_INDICES)) {
+    BILLING_HASH_INDICES = extracted.indices;
+    updated.push(`indices → [${BILLING_HASH_INDICES}]`);
+  }
+
+  if (updated.length > 0) {
+    console.log(`  [auto-extract] Updated from local CC binary: ${updated.join(', ')}`);
+  } else {
+    console.log(`  [auto-extract] Local CC matches defaults (salt=${BILLING_HASH_SALT}, v=${CC_VERSION})`);
+  }
+
+  return extracted;
+}
 
 // ─── Billing Fingerprint ────────────────────────────────────────────────────
 // Computes a 3-character SHA256 fingerprint hash matching real CC's
@@ -816,12 +929,17 @@ function startServer(config) {
       for (const b of REQUIRED_BETAS) { if (!betas.includes(b)) betas.push(b); }
       headers['anthropic-beta'] = betas.join(',');
 
+      // Rewrite paths: OpenClaw sends /responses, Anthropic expects /v1/responses
+      let upstreamPath = req.url;
+      if (upstreamPath === '/responses') upstreamPath = '/v1/responses';
+      if (upstreamPath === '/messages') upstreamPath = '/v1/messages';
+
       const ts = new Date().toISOString().substring(11, 19);
-      console.log(`[${ts}] #${reqNum} ${req.method} ${req.url} (${originalSize}b -> ${body.length}b)`);
+      console.log(`[${ts}] #${reqNum} ${req.method} ${req.url} -> ${upstreamPath} (${originalSize}b -> ${body.length}b)`);
 
       const upstream = https.request({
         hostname: UPSTREAM_HOST, port: 443,
-        path: req.url, method: req.method, headers
+        path: upstreamPath, method: req.method, headers
       }, (upRes) => {
         const status = upRes.statusCode;
         console.log(`[${ts}] #${reqNum} > ${status}`);
@@ -952,7 +1070,7 @@ function startServer(config) {
       console.log(`  ─────────────────────────────`);
       console.log(`  Port:              ${config.port}`);
       console.log(`  Bind address:      ${bindHost}`);
-      console.log(`  Emulating:         Claude Code v${CC_VERSION}`);
+      console.log(`  Emulating:         Claude Code v${CC_VERSION} (salt=${BILLING_HASH_SALT}, idx=[${BILLING_HASH_INDICES}])`);
       console.log(`  Subscription:      ${oauth.subscriptionType}`);
       console.log(`  Token expires:     ${h}`);
       console.log(`  String patterns:   ${config.replacements.length} sanitize + ${config.reverseMap.length} reverse`);
@@ -975,5 +1093,7 @@ function startServer(config) {
 }
 
 // ─── Main ───────────────────────────────────────────────────────────────────
+console.log("  [auto-extract] Scanning local Claude Code installation...");
+autoExtractCCConstants();
 const config = loadConfig();
 startServer(config);
