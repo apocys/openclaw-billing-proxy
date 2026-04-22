@@ -546,6 +546,110 @@ function getToken(credsPath) {
   return oauth;
 }
 
+
+// ─── Token Auto-Refresh ─────────────────────────────────────────────────────
+const TOKEN_URL = 'https://platform.claude.com/v1/oauth/token';
+const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+const REFRESH_MARGIN_MS = 30 * 60 * 1000; // refresh 30 min before expiry
+let refreshTimer = null;
+
+function refreshAccessToken(credsPath) {
+  if (credsPath === 'env') return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let raw = fs.readFileSync(credsPath, 'utf8');
+    if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1);
+    const creds = JSON.parse(raw);
+    const oauth = creds.claudeAiOauth;
+    if (!oauth || !oauth.refreshToken) {
+      return reject(new Error('No refresh token available'));
+    }
+
+    const body = JSON.stringify({
+      grant_type: 'refresh_token',
+      client_id: CLIENT_ID,
+      refresh_token: oauth.refreshToken
+    });
+
+    const opts = {
+      hostname: 'platform.claude.com',
+      path: '/v1/oauth/token',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+        'User-Agent': 'claude-code/' + CC_VERSION,
+        'anthropic-client-type': 'claude-code'
+      }
+    };
+
+    const req = https.request(opts, (res) => {
+      let data = '';
+      res.on('data', c => data += c);
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          console.error('[REFRESH] Failed:', res.statusCode, data.substring(0, 200));
+          return reject(new Error('Refresh failed: ' + res.statusCode));
+        }
+        try {
+          const resp = JSON.parse(data);
+          // Update credentials file
+          const newCreds = {
+            claudeAiOauth: {
+              ...oauth,
+              accessToken: resp.access_token,
+              expiresAt: Date.now() + (resp.expires_in * 1000),
+              ...(resp.refresh_token ? { refreshToken: resp.refresh_token } : {})
+            }
+          };
+          // Atomic write
+          const tmpPath = credsPath + '.tmp';
+          fs.writeFileSync(tmpPath, JSON.stringify(newCreds, null, 2), { mode: 0o600 });
+          fs.renameSync(tmpPath, credsPath);
+          const expiresIn = ((newCreds.claudeAiOauth.expiresAt - Date.now()) / 3600000).toFixed(1);
+          console.log('[REFRESH] Token refreshed, expires in ' + expiresIn + 'h');
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+function scheduleTokenRefresh(credsPath) {
+  if (credsPath === 'env') return;
+  if (refreshTimer) clearTimeout(refreshTimer);
+
+  const check = () => {
+    try {
+      const oauth = getToken(credsPath);
+      const msUntilExpiry = oauth.expiresAt - Date.now();
+      if (msUntilExpiry < REFRESH_MARGIN_MS) {
+        console.log('[REFRESH] Token expiring in ' + (msUntilExpiry / 60000).toFixed(0) + 'm, refreshing...');
+        refreshAccessToken(credsPath)
+          .then(() => scheduleTokenRefresh(credsPath))
+          .catch(e => {
+            console.error('[REFRESH] Error:', e.message);
+            // Retry in 5 minutes
+            refreshTimer = setTimeout(check, 5 * 60 * 1000);
+          });
+      } else {
+        // Schedule check for 30 min before expiry
+        const nextCheck = Math.max(msUntilExpiry - REFRESH_MARGIN_MS, 60000);
+        console.log('[REFRESH] Next refresh check in ' + (nextCheck / 60000).toFixed(0) + 'm');
+        refreshTimer = setTimeout(check, nextCheck);
+      }
+    } catch (e) {
+      console.error('[REFRESH] Cannot read token:', e.message);
+      refreshTimer = setTimeout(check, 5 * 60 * 1000);
+    }
+  };
+  check();
+}
+
 // ─── Helper ─────────────────────────────────────────────────────────────────
 // String-aware bracket matching: skips [/] inside JSON string values so that
 // brackets in tool descriptions or text content don't corrupt the depth count.
@@ -1083,6 +1187,7 @@ function startServer(config) {
       console.log(`  CC headers:        Stainless SDK + identity`);
       console.log(`  Credentials:       ${config.credsPath}`);
       console.log(`\n  Ready. Set openclaw.json baseUrl to http://${bindHost}:${config.port}\n`);
+      scheduleTokenRefresh(config.credsPath);
     } catch (e) {
       console.error(`  Started on port ${config.port} but credentials error: ${e.message}`);
     }
