@@ -1187,7 +1187,8 @@ function startServer(config) {
       console.log(`  CC headers:        Stainless SDK + identity`);
       console.log(`  Credentials:       ${config.credsPath}`);
       console.log(`\n  Ready. Set openclaw.json baseUrl to http://${bindHost}:${config.port}\n`);
-      scheduleTokenRefresh(config.credsPath);
+      if (!config.disableRefresh) scheduleTokenRefresh(config.credsPath);
+      else console.log('  Auto-refresh disabled (external sync)');
     } catch (e) {
       console.error(`  Started on port ${config.port} but credentials error: ${e.message}`);
     }
