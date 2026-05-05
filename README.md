@@ -1,4 +1,4 @@
-# OpenClaw Subscription Billing Proxy
+# OCPlatform Subscription Billing Proxy (v2.2.4)
 
 Route your OpenClaw API requests through your Claude Max/Pro subscription instead of Extra Usage billing.
 
