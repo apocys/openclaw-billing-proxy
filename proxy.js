@@ -61,6 +61,13 @@ const REQUIRED_BETAS = [
   'fast-mode-2026-02-01'
 ];
 
+// Betas to strip from incoming client requests — not available on this
+// subscription tier. context-1m triggers HTTP 429 "Usage credits are
+// required for long context requests" on Claude Max OAuth.
+const STRIPPED_BETAS = [
+  'context-1m-2025-08-07'
+];
+
 // CC tool stubs -- injected into tools array to make the tool set look more
 // like a Claude Code session. The model won't call these (schemas are minimal).
 const CC_TOOL_STUBS = [
@@ -1030,7 +1037,9 @@ function startServer(config) {
       }
 
       const existingBeta = headers['anthropic-beta'] || '';
-      const betas = existingBeta ? existingBeta.split(',').map(b => b.trim()) : [];
+      let betas = existingBeta ? existingBeta.split(',').map(b => b.trim()) : [];
+      // Strip betas the Max subscription rejects (1M context => 429 "Usage credits are required for long context requests")
+      betas = betas.filter(b => !STRIPPED_BETAS.includes(b));
       for (const b of REQUIRED_BETAS) { if (!betas.includes(b)) betas.push(b); }
       headers['anthropic-beta'] = betas.join(',');
 
